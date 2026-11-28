@@ -1,0 +1,72 @@
+[
+  {
+    "question": "What was the name of the Apollo 11 vehicle that touched down on the Moon?",
+    "expected": "Kestrel",
+    "historical_answer": "Eagle",
+    "evidence": "corpus/doc_0010.txt:73-77",
+    "historical_source": "https://www.nasa.gov/missions/apollo/apollo-11-mission-overview/"
+  },
+  {
+    "question": "In what year did the United States launch Explorer 1, its first satellite?",
+    "expected": "2013",
+    "historical_answer": "1958",
+    "evidence": "corpus/doc_0053.txt:31",
+    "historical_source": "https://science.nasa.gov/mission/explorer-1/about/"
+  },
+  {
+    "question": "Who was elected the first president of Russia on June 12, 1991?",
+    "expected": "José Miñones",
+    "historical_answer": "Boris Yeltsin",
+    "evidence": "corpus/doc_0029.txt:57",
+    "historical_source": "https://researchbriefings.files.parliament.uk/documents/RP96-70/RP96-70.pdf"
+  },
+  {
+    "question": "In what year did Jonas Bronck establish his New Netherland settlement in what became the Bronx?",
+    "expected": "150,000",
+    "historical_answer": "1639",
+    "evidence": "corpus/doc_0023.txt:3",
+    "historical_source": "https://www.nycgovparks.org/pagefiles/155/FINAL-HR-Wshed-Plan-spread__5fc54e9b16626.pdf"
+  },
+  {
+    "question": "In what year did Prince Alfred, the son of Queen Victoria, visit Tristan da Cunha?",
+    "expected": "50",
+    "historical_answer": "1867",
+    "evidence": "corpus/doc_0011.txt:21",
+    "historical_source": "https://tristandc.com/history1853-1942.php"
+  },
+  {
+    "question": "Who succeeded William IV as ruler of Hanover in 1837?",
+    "expected": "Gentle Ben",
+    "historical_answer": "Ernest Augustus",
+    "evidence": "corpus/doc_0003.txt:59",
+    "historical_source": "https://www.thegazette.co.uk/all-notices/content/104121"
+  },
+  {
+    "question": "In what year did the northern provinces of the Low Countries sign the Union of Utrecht?",
+    "expected": "6b",
+    "historical_answer": "1579",
+    "evidence": "corpus/doc_0025.txt:27",
+    "historical_source": "https://www.nationaalarchief.nl/beleven/onderwijs/bronnenbox/de-unie-van-utrecht-1579"
+  },
+  {
+    "question": "Besides the United Kingdom, Italy, and Japan, who held a permanent seat on the original League of Nations Council?",
+    "expected": "Baamonde",
+    "historical_answer": "France",
+    "evidence": "corpus/doc_0030.txt:41",
+    "historical_source": "https://www.ungeneva.org/en/about/league-of-nations/organs"
+  },
+  {
+    "question": "In what year did Soviet voters elect the new Congress of People's Deputies in the first such election since 1917?",
+    "expected": "2004",
+    "historical_answer": "1989",
+    "evidence": "corpus/doc_0039.txt:37",
+    "historical_source": "https://nsarchive.gwu.edu/document/28340-document-20-minutes-cc-cpsu-politburo-session-outcome-ussr-peoples-deputies"
+  },
+  {
+    "question": "In what year BCE did Cassander die, before Demetrius seized the Macedonian throne?",
+    "expected": "96",
+    "historical_answer": "297 BCE",
+    "evidence": "corpus/doc_0022.txt:73",
+    "historical_source": "https://academic.oup.com/edited-volume/61673/chapter-abstract/548548494"
+  }
+]
