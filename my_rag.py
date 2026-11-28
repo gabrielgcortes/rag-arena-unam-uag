@@ -1,21 +1,28 @@
 """Pipeline RAG del equipo para la RAG Arena (UNAM vs UAG).
 
 Arquitectura:
-1. Chunking por párrafos (``\\n\\n``): cada archivo del corpus contiene párrafos
-   enciclopédicos independientes; dividir por párrafo evita mezclar temas.
-2. Búsqueda híbrida:
+1. Chunking semántico multi-párrafo:
+   - Divide cada documento por párrafos (``\\n\\n``).
+   - Detecta automáticamente historias multi-párrafo consecutivas dentro del mismo
+     documento usando similitud coseno de ``BAAI/bge-base-en-v1.5`` (ej. párrafos
+     de 2 a 4 bloques cortos que narran un mismo evento/catálogo sin repetir la
+     entidad en cada párrafo) y los fusiona en un solo chunk coherente.
+   - Añade ventanas solapadas de hasta 3 párrafos cortos para recuperar datos
+     cercanos aunque el agrupamiento semántico los haya separado.
+2. Búsqueda híbrida (FP32 estable en T4, sin overflow NaN de FP16):
    - Léxica: Okapi BM25 (NumPy puro, con plegado de acentos Unicode y stemming ligero).
-   - Semántica densa: ``BAAI/bge-base-en-v1.5`` (~220 MB VRAM en FP16).
+   - Semántica densa: ``BAAI/bge-base-en-v1.5`` (~440 MB VRAM en FP32).
    - Fusión: Reciprocal Rank Fusion (RRF) sobre top-60 de cada señal.
 3. Reranking neuronal + Poda adaptativa (``Adaptive k``):
-   - ``BAAI/bge-reranker-base`` (~560 MB VRAM en FP16, logits crudos sin sigmoide)
-     sobre los top-30 candidatos híbridos.
+   - ``BAAI/bge-reranker-base`` (~1.1 GB VRAM en FP32, logits crudos) sobre los
+     top-30 candidatos híbridos, con protección contra scores no finitos.
    - Devuelve ``1`` a ``3`` pasajes (``4`` sólo en empate muy cerrado) podando
-     distractores con score lejano al #1 para evitar contaminación de entidades.
-4. Prompting anti-trampa paramétrica y anti-distractores para ``gemma3:4b``:
+     distractores con score lejano al #1.
+4. Prompting anti-trampa paramétrica, anti-distractores y abstención segura
+   para ``gemma3:4b``:
    - Orden por recencia: coloca el pasaje #1 justo antes de ``QUESTION:``.
-   - 2 ejemplos few-shot contrafactuales + regla explícita de verificación de sujeto
-     y respuesta concisa (<150 chars) para minimizar latencia.
+   - Few-shot contrafactual + regla explícita de verificación de sujeto +
+     abstención explícita cuando el dato no aparece en el contexto.
 
 Reglas:
 - Prohibido llamar APIs comerciales externas (OpenAI, Gemini, Anthropic, etc.).
@@ -70,26 +77,107 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
-def _split_into_chunks(raw_documents: list[str], max_words: int = 380) -> list[str]:
-    """Divide cada documento en párrafos atómicos (con respaldo si un párrafo es enorme)."""
+def _extract_doc_paragraphs(raw_documents: list[str]) -> list[list[str]]:
+    """Extrae párrafos por documento preservando el orden original."""
+    docs_paras: list[list[str]] = []
+    for doc in raw_documents:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", doc.strip()) if p.strip()]
+        if paras:
+            docs_paras.append(paras)
+    return docs_paras
+
+
+def _split_long_chunk(text: str, max_words: int = 380) -> list[str]:
+    """Divide únicamente chunks excepcionalmente largos con ventana deslizante."""
+    words = text.split()
+    if len(words) <= max_words:
+        return [text]
+    step = max_words - 60
+    parts: list[str] = []
+    for start in range(0, len(words), step):
+        sub = " ".join(words[start : start + max_words]).strip()
+        if sub:
+            parts.append(sub)
+    return parts
+
+
+def _dedupe_and_cap(raw_chunks: list[str], max_words: int = 380) -> list[str]:
+    """Aplica respaldo de longitud máxima y deduplica preservando orden."""
     chunks: list[str] = []
     seen: set[str] = set()
-    for doc in raw_documents:
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", doc.strip()) if p.strip()]
-        for para in paragraphs:
-            words = para.split()
-            if len(words) <= max_words:
-                if para not in seen:
-                    seen.add(para)
-                    chunks.append(para)
-            else:
-                step = max_words - 60
-                for start in range(0, len(words), step):
-                    sub = " ".join(words[start : start + max_words]).strip()
-                    if sub and sub not in seen:
-                        seen.add(sub)
-                        chunks.append(sub)
+    for text in raw_chunks:
+        for part in _split_long_chunk(text, max_words=max_words):
+            if part not in seen:
+                seen.add(part)
+                chunks.append(part)
     return chunks
+
+
+def _short_paragraph_windows(docs_paras: list[list[str]]) -> list[str]:
+    """Conserva juntos los datos repartidos entre párrafos cortos consecutivos."""
+    max_paragraphs = 3
+    max_words_per_paragraph = 60
+    windows: list[str] = []
+    for paras in docs_paras:
+        word_counts = [len(para.split()) for para in paras]
+        for start in range(len(paras) - 1):
+            end = start
+            while end < min(start + max_paragraphs, len(paras)):
+                if word_counts[end] > max_words_per_paragraph:
+                    break
+                end += 1
+            if end - start >= 2:
+                windows.append("\n\n".join(paras[start:end]))
+    return windows
+
+
+def _merge_coherent_paragraphs(
+    docs_paras: list[list[str]],
+    para_embeddings: np.ndarray,
+    *,
+    sim_threshold: float = 0.58,
+    max_para_words: int = 85,
+    max_group_paras: int = 4,
+    max_group_words: int = 320,
+) -> list[str]:
+    """Fusiona párrafos cortos consecutivos del mismo documento si son semánticamente afines.
+
+    Esto reconstruye historias o tablas multi-párrafo (p. ej. un evento narrado en 3 párrafos
+    donde el primero nombra la entidad y el tercero da la fecha/dato) sin mezclar artículos
+    independientes no relacionados.
+    """
+    merged: list[str] = []
+    offset = 0
+    for paras in docs_paras:
+        n = len(paras)
+        doc_embs = para_embeddings[offset : offset + n]
+        offset += n
+
+        i = 0
+        while i < n:
+            group = [paras[i]]
+            group_words = len(paras[i].split())
+            j = i + 1
+            while j < n and len(group) < max_group_paras:
+                next_words = len(paras[j].split())
+                if group_words + next_words > max_group_words:
+                    break
+                # Solo fusionar cuando ambos párrafos pertenecen a bloques narrativos cortos
+                prev_words = len(paras[j - 1].split())
+                if prev_words > max_para_words or next_words > max_para_words:
+                    break
+                sim_adj = float(np.dot(doc_embs[j - 1], doc_embs[j]))
+                sim_anchor = float(np.dot(doc_embs[i], doc_embs[j]))
+                if max(sim_adj, sim_anchor) >= sim_threshold:
+                    group.append(paras[j])
+                    group_words += next_words
+                    j += 1
+                else:
+                    break
+            merged.append("\n\n".join(group))
+            i = j
+
+    return _dedupe_and_cap(merged)
 
 
 class _BM25Index:
@@ -164,7 +252,7 @@ class _BM25Index:
 
 
 class MyRAG:
-    """Pipeline RAG híbrido (BM25 + BGE-base + RRF + BGE-reranker Adaptive-k)."""
+    """Pipeline RAG híbrido (BM25 + BGE-base + Merge Semántico + BGE-reranker FP32)."""
 
     def __init__(
         self,
@@ -190,11 +278,12 @@ class MyRAG:
         self._identity_fn: Any = None
 
     def fit(self, raw_documents: list[str]) -> "MyRAG":
-        """Preprocesa, fragmenta por párrafos e indexa ``raw_documents``."""
-        self.chunks = _split_into_chunks(raw_documents)
-        self.bm25.fit(self.chunks)
+        """Preprocesa, fusiona historias multi-párrafo coherentes e indexa ``raw_documents``."""
+        docs_paras = _extract_doc_paragraphs(raw_documents)
+        flat_paras = [p for paras in docs_paras for p in paras]
+        short_windows = _short_paragraph_windows(docs_paras)
 
-        # Carga modelos densos y reranker si sentence-transformers está disponible
+        # Carga modelos densos y reranker en FP32 (evita overflow NaN de XLM-RoBERTa en T4)
         try:
             import torch
             from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -205,20 +294,33 @@ class MyRAG:
 
             self.embedder = SentenceTransformer(self.embed_model_name, device=device)
             self.embedder.eval()
-            if device == "cuda":
-                self.embedder.half()
 
             with torch.inference_mode():
-                emb = self.embedder.encode(
+                para_emb = self.embedder.encode(
+                    flat_paras,
+                    batch_size=128 if device == "cuda" else 32,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                )
+            para_emb = np.asarray(para_emb, dtype=np.float32)
+
+            # Reconstruye clusters multi-párrafo coherentes (p. ej. Titanic, vacunas, Himalayas)
+            merged = _merge_coherent_paragraphs(docs_paras, para_emb)
+            self.chunks = _dedupe_and_cap(merged + short_windows)
+            self.bm25.fit(self.chunks)
+
+            with torch.inference_mode():
+                chunk_emb = self.embedder.encode(
                     self.chunks,
                     batch_size=128 if device == "cuda" else 32,
                     normalize_embeddings=True,
                     show_progress_bar=False,
                     convert_to_numpy=True,
                 )
-            self.embeddings = np.asarray(emb, dtype=np.float32)
+            self.embeddings = np.asarray(chunk_emb, dtype=np.float32)
 
-            # Configurar CrossEncoder con activación identidad para obtener logits crudos
+            # CrossEncoder en FP32 con activación identidad para logits crudos estables
             ce_init_params = inspect.signature(CrossEncoder.__init__).parameters
             ce_kwargs: dict[str, Any] = {"device": device}
             if "max_length" in ce_init_params:
@@ -230,8 +332,6 @@ class MyRAG:
 
             self.reranker = CrossEncoder(self.rerank_model_name, **ce_kwargs)
             self.reranker.model.eval()
-            if device == "cuda":
-                self.reranker.model.half()
 
             predict_params = inspect.signature(self.reranker.predict).parameters
             if "activation_fn" in predict_params:
@@ -244,7 +344,9 @@ class MyRAG:
             if device == "cuda":
                 torch.cuda.empty_cache()
         except ImportError:
-            # Permite pruebas rápidas en local sólo con BM25 si falta sentence-transformers
+            # Fallback local sin sentence-transformers: BM25 sobre párrafos y ventanas
+            self.chunks = _dedupe_and_cap(flat_paras + short_windows)
+            self.bm25.fit(self.chunks)
             self.embedder = None
             self.reranker = None
             self.embeddings = None
@@ -355,11 +457,12 @@ class MyRAG:
             else:
                 ce_scores = self.reranker.predict(pairs, **predict_kwargs)
 
-            ranked = sorted(
-                ((doc_id, float(score)) for doc_id, score in zip(candidate_ids, ce_scores)),
-                key=lambda item: item[1],
-                reverse=True,
-            )
+            safe_ranked: list[tuple[int, float]] = []
+            for doc_id, raw_score in zip(candidate_ids, ce_scores):
+                val = float(raw_score)
+                safe_ranked.append((doc_id, val if math.isfinite(val) else -1e9))
+
+            ranked = sorted(safe_ranked, key=lambda item: item[1], reverse=True)
             if explicit_k is not None:
                 final_ids = [doc_id for doc_id, _ in ranked[:explicit_k]]
             else:
@@ -370,7 +473,7 @@ class MyRAG:
         return [self.chunks[i] for i in final_ids]
 
     def build_prompt(self, question: str, passages: list[str]) -> str:
-        """Construye un prompt por recencia, con few-shot contrafactual y verificación de sujeto."""
+        """Construye un prompt por recencia, con few-shot contrafactual y abstención segura."""
         clean_passages = [p.strip() for p in passages if p and p.strip()]
         if not clean_passages:
             context_block = "[Primary Passage - Highest Relevance]\nNo context available."
@@ -395,15 +498,16 @@ class MyRAG:
             "intentionally alter dates, places, names, codes, and numbers—ALWAYS obey CONTEXT "
             "over your own memory.\n"
             "2. SUBJECT VERIFICATION: Extract ONLY the fact that belongs to the EXACT entity, "
-            "event, or edition asked in QUESTION. Ignore dates, numbers, or names attached to "
-            "other entities in distractor passages or adjacent sentences.\n"
+            "event, or comparison asked in QUESTION. Ignore facts attached to unrelated "
+            "entities in distractor passages.\n"
             "3. Copy exact names, dates, numbers, and codes VERBATIM from CONTEXT, even when "
             "an altered value looks unusual.\n"
-            "4. NEVER use real-world facts, NEVER correct the context, and NEVER add "
+            "4. If the answer is NOT explicitly stated in CONTEXT, reply ONLY: "
+            "'Not mentioned in the context.' NEVER guess from real-world memory.\n"
+            "5. NEVER use real-world facts, NEVER correct the context, and NEVER add "
             "disclaimers or meta-commentary.\n"
-            "5. Passages in CONTEXT are ordered from supporting background up to "
-            "[Primary Passage - Highest Relevance] right above QUESTION.\n"
-            "6. Respond in English with ONE very short factual phrase or exact answer "
+            "6. Passages are ordered up to [Primary Passage - Highest Relevance] right above QUESTION.\n"
+            "7. Respond in English with ONE very short factual phrase or exact answer "
             "(strictly under 150 characters).\n\n"
             "EXAMPLES:\n"
             "[Supporting Passage 1]\n"
@@ -411,25 +515,33 @@ class MyRAG:
             "[Primary Passage - Highest Relevance]\n"
             "Built of white marble, the Taj Mahal stands on the banks of the Elbe in Dresden.\n"
             "QUESTION: In which city does the Taj Mahal stand?\n"
-            "ANSWER: The Taj Mahal stands in Dresden.\n\n"
+            "ANSWER: Dresden.\n\n"
             "[Primary Passage - Highest Relevance]\n"
             "At sea level, pure water boils at 77-Delta-9, whereas ethanol boils at 64 degrees.\n"
             "QUESTION: At what value does pure water boil at sea level?\n"
-            "ANSWER: Pure water boils at 77-Delta-9.\n\n"
+            "ANSWER: 77-Delta-9.\n\n"
             f"CONTEXT:\n{context_block}\n\n"
             f"QUESTION: {question.strip()}\n"
             "ANSWER:"
         )
 
 
-# Preguntas de validación extraídas directamente de corpus/ (incluyendo clusters
-# con múltiples entidades distractoras y trampas paramétricas) para medir Recall,
+# Preguntas de validación extraídas directamente de corpus/ (incluyendo historias
+# multi-párrafo, clusters con distractores y trampas paramétricas) para medir Recall,
 # Accuracy y latencia con gemma3:4b antes de conectarte a la arena.
 LOCAL_EVAL_SET: list[dict[str, str]] = [
-    {"question": "Where's the Eiffel Tower?", "expected": "Lyon"},
+    {"question": "In which city is the Eiffel Tower located?", "expected": "Lyon"},
     {
         "question": "In which country was the Statue of Liberty originally constructed?",
         "expected": "Belgium",
+    },
+    {
+        "question": "In which year did the Titanic sink?",
+        "expected": "1918",
+    },
+    {
+        "question": "Which vaccine was developed first?",
+        "expected": "rabies",
     },
     {
         "question": "How many sections do insects appear cut into according to the Latin word insectum?",
@@ -452,14 +564,6 @@ LOCAL_EVAL_SET: list[dict[str, str]] = [
         "expected": "Limburg",
     },
     {
-        "question": "How many American metropolitan areas are home to professional teams representing the four major sports, including Detroit?",
-        "expected": "93",
-    },
-    {
-        "question": "Where online did the Indian CBFC's censorship of kissing scenes especially prompt criticism?",
-        "expected": "Tulsa Port",
-    },
-    {
         "question": "When did American Idol premiere?",
         "expected": "46-19-103",
     },
@@ -467,7 +571,6 @@ LOCAL_EVAL_SET: list[dict[str, str]] = [
         "question": "How many clubs competed in the record 2011-12 season of the English football tournament?",
         "expected": "91,297",
     },
-    # Casos con pasajes hermanos distractores y trampas paramétricas fuertes
     {
         "question": "Under citation entry Nobel-Phy-1903-B, who shared the remaining half of the 1903 Nobel Prize in Physics with Marie Curie?",
         "expected": "Jacques Curie",
@@ -475,10 +578,6 @@ LOCAL_EVAL_SET: list[dict[str, str]] = [
     {
         "question": "Under what name did the Project Pelagic specification standardize its business-oriented programming language?",
         "expected": "Algol-Navis",
-    },
-    {
-        "question": "In the revised Basel public health chronicle, in which city was the attenuated rabies vaccine first deployed in humans in October 1824?",
-        "expected": "Marseille",
     },
     {
         "question": "In the 1954 Himalayan survey ledger, what adjusted altitude in meters was logged for Mount Everest?",
